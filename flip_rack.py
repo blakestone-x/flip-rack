@@ -1,7 +1,7 @@
 """Plan a small two-sided card batch that shares a drying rack."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 
@@ -62,6 +62,22 @@ def schedule(batch):
         # Stable ties keep the first emitted action: front, back, then wait.
         return min(candidates, key=lambda candidate: candidate[0])
     return solve(Rack(batch.cards))
+
+
+def by_deadline(batch, deadline):
+    """Return the largest complete batch and its earliest-finish recipe."""
+    low, high = 1, batch.cards
+    best = replace(batch, cards=0), 0, ()
+    while low <= high:
+        count = (low + high) // 2
+        candidate = replace(batch, cards=count)
+        finish, recipe = schedule(candidate)
+        if finish <= deadline:
+            best = candidate, finish, recipe
+            low = count + 1
+        else:
+            high = count - 1
+    return best
 
 
 def greedy(batch, preferred):
@@ -126,15 +142,30 @@ def bounded(low, high):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.add_argument("--cards", type=bounded(1, 8), required=True)
+    ap.add_argument("--cards", type=bounded(1, 8), required=True,
+                    help="batch size, or available card count with --deadline")
     ap.add_argument("--slots", type=bounded(1, 3), required=True)
     ap.add_argument("--front-work", type=bounded(1, 60), required=True, metavar="MIN")
     ap.add_argument("--front-hold", type=bounded(1, 60), required=True, metavar="MIN")
     ap.add_argument("--back-work", type=bounded(1, 60), required=True, metavar="MIN")
     ap.add_argument("--back-hold", type=bounded(1, 60), required=True, metavar="MIN")
+    ap.add_argument("--deadline", type=int, metavar="MIN",
+                    help="plan as many available cards as can be dry by this elapsed minute")
     args = ap.parse_args()
-    batch = Batch(**vars(args))
-    print_plan(batch, *schedule(batch))
+    opts = vars(args)
+    deadline = opts.pop("deadline")
+    if deadline is not None and deadline < 0:
+        ap.error("--deadline must be a nonnegative whole minute")
+    batch = Batch(**opts)
+    if deadline is None:
+        print_plan(batch, *schedule(batch))
+        return
+    planned, finish, recipe = by_deadline(batch, deadline)
+    print(f"Deadline: minute {deadline} | Plan {planned.cards} of {batch.cards} available cards.")
+    if planned.cards:
+        print_plan(planned, finish, recipe)
+    else:
+        print("No card can finish both holds by the deadline; no work scheduled.")
 
 
 if __name__ == "__main__":

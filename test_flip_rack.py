@@ -1,10 +1,11 @@
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 import subprocess
 import sys
 import unittest
 
-from flip_rack import Batch, FRONT, BACK, WAIT, schedule
+from flip_rack import Batch, FRONT, BACK, WAIT, by_deadline, schedule
 
 
 ROOT = Path(__file__).resolve().parent
@@ -94,6 +95,27 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("14–16   Front of card 2 → slot 1", out)
         self.assertIn("minute 14 card 1 (slot 1)", out)
 
+    def test_deadline_caps_plan_and_includes_exact_finish(self):
+        args = ("--cards", "5", "--slots", "2", "--front-work", "1", "--front-hold", "2",
+                "--back-work", "2", "--back-hold", "1")
+        for deadline, count in ((0, 0), (5, 0), (6, 1), (18, 4), (19, 5), (2000, 5)):
+            with self.subTest(deadline=deadline):
+                out = self.cli(0, *args, "--deadline", str(deadline)).stdout
+                header = f"Deadline: minute {deadline} | Plan {count} of 5 available cards.\n"
+                self.assertTrue(out.startswith(header))
+                if count:
+                    self.assertEqual(out.removeprefix(header),
+                                     self.cli(0, "--cards", str(count), *args[2:]).stdout)
+                else:
+                    self.assertIn("no work scheduled", out)
+                    self.assertNotIn("Front of card", out)
+
+    def test_invalid_deadline_produces_no_plan(self):
+        args = ("--cards", "2", "--slots", "1", "--front-work", "1", "--front-hold", "1",
+                "--back-work", "1", "--back-hold", "1")
+        for value in ("-1", "1.5"):
+            self.assertEqual(self.cli(2, *args, "--deadline", value).stdout, "")
+
     def test_bounds_and_missing_input_fail_without_result(self):
         args = ["--cards", "5", "--slots", "2", "--front-work", "1", "--front-hold", "2",
                 "--back-work", "2", "--back-hold", "1"]
@@ -108,6 +130,20 @@ class EndToEnd(unittest.TestCase):
 
 
 class Correctness(unittest.TestCase):
+    def test_deadline_matches_minute_oracle_per_candidate_size(self):
+        for slots, fw, fh, bw, bh in product((1, 2), *([(1, 2)] * 4)):
+            batch = Batch(4, slots, fw, fh, bw, bh)
+            ends = [0] + [oracle(replace(batch, cards=n)) for n in range(1, 5)]
+            for deadline in range(ends[-1] + 2):
+                with self.subTest(batch=batch, deadline=deadline):
+                    n = max(i for i, end in enumerate(ends) if end <= deadline)
+                    planned, finish, recipe = by_deadline(batch, deadline)
+                    self.assertEqual((planned, finish), (replace(batch, cards=n), ends[n]))
+                    if n:
+                        check_recipe(self, planned, finish, recipe)
+                    else:
+                        self.assertEqual(recipe, ())
+
     def test_all_96_small_batches_match_independent_minute_oracle(self):
         for limits in product((1, 2, 3), *([(1, 2)] * 5)):
             batch = Batch(*limits)

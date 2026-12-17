@@ -23,6 +23,19 @@ each finished card is removable. In this invented example, at minute 12
 card 4 is already eligible to flip. The faster plan waits one minute to
 free slot 1 and stamp card 5's front, then flips card 4 while card 5 waits.
 
+## Start from a deadline
+
+Add `--deadline 18` to the example to find the most cards that can complete
+both drying holds by minute 18. It plans 4 of the 5 available cards and
+leaves the fifth unstarted. At `--deadline 19` all 5 fit.
+
+With this option, `--cards` is the stock limit and the deadline is a
+nonnegative whole minute counted from the start. Finishing exactly at that
+minute qualifies. A plan of zero cards is valid and prints no work steps.
+The tool checks the largest feasible count and uses its earliest-finishing
+schedule. Removing work from a feasible batch can only free time and slots,
+so if a count cannot make the deadline, no larger count can either.
+
 ## What the model assumes
 
 - **One maker** does one front or flip-and-back operation at a time. All
