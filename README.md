@@ -1,0 +1,67 @@
+# Flip Rack
+
+Plan a small run of two-sided hand-stamped cards when there are only a few
+drying spots. Flip Rack tells you when to start a front, flip a ready card,
+or wait for a slot. Sometimes neither “do all the fronts” nor “always flip
+the next card” is the fastest way to finish.
+
+## Try it
+
+Python 3.10+; no packages or network.
+
+```sh
+python3 flip_rack.py --cards 5 --slots 2 --front-work 1 --front-hold 2 --back-work 2 --back-hold 1
+```
+
+```text
+All cards dry by minute 19 in this model.
+Simple rule baselines: fronts first 20 min; flip ready cards first 20 min.
+```
+
+The full output is a numbered-slot work card, with a separate list of when
+each finished card is removable. In this invented example, at minute 12
+card 4 is already eligible to flip. The faster plan waits one minute to
+free slot 1 and stamp card 5's front, then flips card 4 while card 5 waits.
+
+## What the model assumes
+
+- **One maker** does one front or flip-and-back operation at a time. All
+  cards use the same durations and are ready to start at minute zero.
+- A card reserves its slot when front work **starts**, even though you
+  haven't placed it yet. It holds that slot through front work, front
+  dwell, flip and back work, and back dwell. There is no overflow surface.
+- An operation can't be interrupted. The front timer starts at the **end**
+  of front work; the back timer starts at the **end** of back work.
+- A card is eligible to unload after its back hold. Unloading is modeled
+  as taking **zero time**; clear the slot before reusing it. If that takes
+  meaningful effort, this model is not an exact fit for your process.
+- Limits: 1–8 cards, 1–3 slots, and each time is 1–60 whole minutes.
+  Valid runs exit 0. Invalid or out-of-scope inputs exit 2 without a plan.
+
+The tool does not estimate drying, inspect materials, or claim that a card
+is actually dry. The numbers above are fictional, not recommended drying
+times. Supply your own observed work times and suitable dwell times, and
+check each face is ready before touching it. Setup, cleanup, changeovers,
+and physical drying variability are outside the model.
+
+## Why the schedule is exact here
+
+For each state, the solver tries stamping a front, flipping a ready card,
+or waiting for the next change in the rack. Between rack changes, starting
+an eligible operation earlier cannot make the rack finish later: no other
+operation happens during that idle gap, and any hold it starts ends
+earlier. That means the search can skip idle times that aren't rack changes.
+Equivalent slots are interchangeable during the search; the printed plan
+assigns the lowest eligible slot number. Exact ties prefer an immediate
+front, then an immediate back, then a wait.
+
+## Test
+
+```sh
+python3 -m unittest -v
+```
+
+Tests replay plans and compare the exact finish with a separate,
+minute-by-minute search across 96 small batches.
+
+MIT licensed.
