@@ -1,0 +1,7 @@
+{
+  "blank_cards": 1,
+  "slots": [
+    {"id": "C3", "side": "back", "remaining": 1},
+    {"id": "C4", "side": "front", "remaining": 0}
+  ]
+}

@@ -36,10 +36,54 @@ The tool checks the largest feasible count and uses its earliest-finishing
 schedule. Removing work from a feasible batch can only free time and slots,
 so if a count cannot make the deadline, no larger count can either.
 
+## Pick up after an interruption
+
+If the plan slips, wait until no stamping operation is in progress, then
+record what's on the rack and how much hold time each card has left:
+
+```json
+{
+  "blank_cards": 1,
+  "slots": [
+    {"id": "C3", "side": "back", "remaining": 1},
+    {"id": "C4", "side": "front", "remaining": 0}
+  ]
+}
+```
+
+```sh
+python3 flip_rack.py --resume examples/resume.json --front-work 1 --front-hold 2 --back-work 2 --back-hold 1
+```
+
+In this fictional snapshot, C4 can be turned now, but the fastest plan
+waits one minute for C3's slot, starts the last blank, then turns C4.
+The batch is done in 7 modeled minutes from the snapshot, rather than
+8 if you always work on the first available side.
+
+- Minute zero is the time of the snapshot, not the start of the job.
+  The operator must be idle. Include only unfinished work.
+- List physical rack slots in order (1 to 3), using `null` for empty spots.
+  Give each occupied position a distinct, case-sensitive card ID. Use
+  1 to 24 ASCII letters, digits, hyphens or underscores, starting with a
+  letter or digit. IDs starting with `new-` are reserved for the remaining
+  blanks.
+- Enter whole minutes remaining, not total elapsed time. A front with
+  zero remaining is ready to turn. If a back is ready to remove, unload
+  it before taking the snapshot and record that slot as empty. Check
+  the actual card first; the timer doesn't detect dryness.
+- The four work/hold flags apply to future stamping and holds. A current
+  hold uses its given remaining time. Blank cards plus occupied slots
+  cannot exceed eight cards.
+- Don't use `--cards`, `--slots` or `--deadline` with `--resume`.
+  A continuation finishes all unfinished cards in the snapshot; it does
+  not drop blanks to fit a deadline.
+
 ## What the model assumes
 
 - **One maker** does one front or flip-and-back operation at a time. All
-  cards use the same durations and are ready to start at minute zero.
+  future operations use the same supplied durations. In a fresh batch all
+  cards start blank; in a resumed batch the snapshot describes the rack
+  at minute zero.
 - A card reserves its slot when front work **starts**, even though you
   haven't placed it yet. It holds that slot through front work, front
   dwell, flip and back work, and back dwell. There is no overflow surface.

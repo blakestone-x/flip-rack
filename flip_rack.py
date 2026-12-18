@@ -3,6 +3,10 @@
 import argparse
 from dataclasses import dataclass, replace
 from functools import lru_cache
+import json
+from pathlib import Path
+import re
+import sys
 
 
 FRONT, BACK, WAIT = "front", "back", "wait"
@@ -27,6 +31,48 @@ class Rack:
     backs: tuple[int, ...] = ()
 
 
+def strict_object(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate JSON field in snapshot")
+    return record
+
+
+def read_snapshot(path):
+    info = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=strict_object)
+    if not isinstance(info, dict) or set(info) != {"blank_cards", "slots"}:
+        raise ValueError("snapshot requires blank_cards and slots")
+    blanks, slots = info["blank_cards"], info["slots"]
+    if type(blanks) is not int or not 0 <= blanks <= 8:
+        raise ValueError("snapshot blank_cards must be an integer from 0 to 8")
+    if not isinstance(slots, list) or not 1 <= len(slots) <= 3:
+        raise ValueError("snapshot slots must list 1 to 3 physical positions")
+    occupied = {}
+    identifiers = set()
+    for number, row in enumerate(slots, 1):
+        if row is None:
+            continue
+        if not isinstance(row, dict) or set(row) != {"id", "side", "remaining"}:
+            raise ValueError(f"slot {number}: expected null or an object with id, side, remaining")
+        label, side, remain = row["id"], row["side"], row["remaining"]
+        if (not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}", label)
+                or label.startswith("new-")):
+            raise ValueError(f"slot {number}: invalid card ID; new- is reserved for blanks")
+        if label in identifiers:
+            raise ValueError(f"slot {number}: duplicate card ID")
+        if side not in (FRONT, BACK) or type(remain) is not int or not 0 <= remain <= 60:
+            raise ValueError(f"slot {number}: expected front/back and 0 to 60 whole minutes remaining")
+        if side == BACK and remain == 0:
+            raise ValueError(f"slot {number}: unload completed cards and mark the slot null")
+        identifiers.add(label)
+        occupied[number] = (label, side, remain)
+    if blanks + len(occupied) > 8:
+        raise ValueError("snapshot has more than 8 unfinished cards")
+    rack = Rack(blanks, tuple(sorted(r for _, k, r in occupied.values() if k == FRONT)),
+                tuple(sorted(r for _, k, r in occupied.values() if k == BACK)))
+    return len(slots), rack, occupied
+
+
 def elapse(blanks, fronts, backs, duration):
     return Rack(blanks, tuple(sorted(max(0, n - duration) for n in fronts)),
                 tuple(sorted(n - duration for n in backs if n > duration)))
@@ -48,7 +94,7 @@ def choices(batch, rack):
         yield WAIT, elapsed, elapse(rack.blanks, rack.fronts, rack.backs, elapsed)
 
 
-def schedule(batch):
+def schedule(batch, initial=None):
     """Return earliest finishing time and recipe, using an exact bounded search."""
     @lru_cache(maxsize=None)
     def solve(rack):
@@ -61,7 +107,7 @@ def schedule(batch):
             candidates.append((elapsed + rest, ((action, elapsed), *next_actions)))
         # Stable ties keep the first emitted action: front, back, then wait.
         return min(candidates, key=lambda candidate: candidate[0])
-    return solve(Rack(batch.cards))
+    return solve(Rack(batch.cards) if initial is None else initial)
 
 
 def by_deadline(batch, deadline):
@@ -80,9 +126,9 @@ def by_deadline(batch, deadline):
     return best
 
 
-def greedy(batch, preferred):
+def greedy(batch, preferred, initial=None):
     """Baseline: work whenever possible, favor one side if both are ready."""
-    rack, elapsed = Rack(batch.cards), 0
+    rack, elapsed = (Rack(batch.cards) if initial is None else initial), 0
     while rack.blanks or rack.fronts:
         options = list(choices(batch, rack))
         _, duration, rack = min(options, key=lambda c: (c[0] == WAIT, c[0] != preferred))
@@ -90,18 +136,30 @@ def greedy(batch, preferred):
     return elapsed + max(rack.backs, default=0)
 
 
-def print_plan(batch, finish, recipe):
-    print(f"All cards dry by minute {finish} in this model.")
-    print(f"Simple rule baselines: fronts first {greedy(batch, FRONT)} min; "
-          f"flip ready cards first {greedy(batch, BACK)} min.")
+def print_plan(batch, finish, recipe, initial=None, occupied=None):
+    if initial is None:
+        print(f"All cards dry by minute {finish} in this model.")
+    elif not recipe:
+        print("No unfinished cards in this snapshot.")
+        return
+    else:
+        print(f"Remaining batch dry by minute {finish} from snapshot (modeled).")
+    print(f"Simple rule baselines: fronts first {greedy(batch, FRONT, initial)} min; "
+          f"flip ready cards first {greedy(batch, BACK, initial)} min.")
     print("  MINUTES  ACTION")
-    rack = {}
+    rack = {} if occupied is None else occupied.copy()
     next_card = 1
     now = 0
-    release = []
+    release = [(r, card, slot) for slot, (card, side, r) in rack.items() if side == BACK]
+
+    dash, arrow = "–", "→"
+    try:
+        (dash + arrow).encode(sys.stdout.encoding or "ascii")
+    except UnicodeEncodeError:
+        dash, arrow = "-", "->"
 
     def line(start, end, action):
-        print(f"  {start:>3}–{end:<3}  {action}")
+        print(f"  {start:>3}{dash}{end:<3}  {action}")
 
     for action, elapsed in recipe:
         # The model treats completed cards as immediately removable. Before
@@ -111,8 +169,9 @@ def print_plan(batch, finish, recipe):
         end = now + elapsed
         if action == FRONT:
             slot = next(i for i in range(1, batch.slots + 1) if i not in rack)
-            rack[slot] = (next_card, FRONT, end + batch.front_hold)
-            line(now, end, f"Front of card {next_card} → slot {slot}")
+            card = next_card if initial is None else f"new-{next_card}"
+            rack[slot] = (card, FRONT, end + batch.front_hold)
+            line(now, end, f"Front of card {card} {arrow} slot {slot}")
             next_card += 1
         elif action == BACK:
             slot = min(pos for pos, (_, side, available) in rack.items()
@@ -120,7 +179,7 @@ def print_plan(batch, finish, recipe):
             card = rack[slot][0]
             rack[slot] = (card, BACK, end + batch.back_hold)
             release.append((end + batch.back_hold, card, slot))
-            line(now, end, f"Flip and stamp card {card} back → same slot {slot}")
+            line(now, end, f"Flip and stamp card {card} back {arrow} same slot {slot}")
         else:
             line(now, end, "Wait for the rack")
         now = end
@@ -142,18 +201,34 @@ def bounded(low, high):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.add_argument("--cards", type=bounded(1, 8), required=True,
+    ap.add_argument("--cards", type=bounded(1, 8),
                     help="batch size, or available card count with --deadline")
-    ap.add_argument("--slots", type=bounded(1, 3), required=True)
+    ap.add_argument("--slots", type=bounded(1, 3))
     ap.add_argument("--front-work", type=bounded(1, 60), required=True, metavar="MIN")
     ap.add_argument("--front-hold", type=bounded(1, 60), required=True, metavar="MIN")
     ap.add_argument("--back-work", type=bounded(1, 60), required=True, metavar="MIN")
     ap.add_argument("--back-hold", type=bounded(1, 60), required=True, metavar="MIN")
     ap.add_argument("--deadline", type=int, metavar="MIN",
                     help="plan as many available cards as can be dry by this elapsed minute")
+    ap.add_argument("--resume", type=Path, metavar="JSON",
+                    help="resume an idle snapshot instead of starting an empty rack")
     args = ap.parse_args()
     opts = vars(args)
     deadline = opts.pop("deadline")
+    resume = opts.pop("resume")
+    if resume is not None:
+        if deadline is not None or opts["cards"] is not None or opts["slots"] is not None:
+            ap.error("--resume cannot be combined with --cards, --slots or --deadline")
+        try:
+            opts["slots"], initial, occupied = read_snapshot(resume)
+        except (OSError, ValueError, RecursionError) as exc:
+            ap.error(str(exc))
+        opts["cards"] = initial.blanks
+        batch = Batch(**opts)
+        print_plan(batch, *schedule(batch, initial), initial, occupied)
+        return
+    if opts["cards"] is None or opts["slots"] is None:
+        ap.error("--cards and --slots are required unless using --resume")
     if deadline is not None and deadline < 0:
         ap.error("--deadline must be a nonnegative whole minute")
     batch = Batch(**opts)

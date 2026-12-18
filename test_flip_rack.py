@@ -1,21 +1,27 @@
 from dataclasses import replace
 from itertools import product
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
-from flip_rack import Batch, FRONT, BACK, WAIT, by_deadline, schedule
+from flip_rack import Batch, Rack, FRONT, BACK, WAIT, by_deadline, schedule
 
 
 ROOT = Path(__file__).resolve().parent
 DEMO = Batch(5, 2, 1, 2, 2, 1)
 
 
-def oracle(batch):
+def oracle(batch, occupied=None):
     """Enumerate minute ticks, tracking the worker and every physical rack slot."""
-    states = {(batch.cards, 0, (None,) * batch.slots)}
-    serial = batch.cards * (batch.front_work + batch.front_hold + batch.back_work + batch.back_hold)
+    initial = (None,) * batch.slots if occupied is None else occupied
+    states = {(batch.cards, 0, initial)}
+    serial = (batch.cards + sum(r is not None for r in initial)) * (
+        batch.front_work + batch.front_hold + batch.back_work + batch.back_hold
+    ) + max((r[1] for r in initial if r is not None), default=0)
     for minute in range(serial + 1):
         following = set()
         for blanks, operator_free, slots in states:
@@ -151,3 +157,91 @@ class Correctness(unittest.TestCase):
                 total, actions = schedule(batch)
                 self.assertEqual(total, oracle(batch))
                 check_recipe(self, batch, total, actions)
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "snap.json"
+
+    def cli(self, *args, path=None, encoding="utf-8"):
+        if path is None:
+            path = ROOT / "examples" / "resume.json"
+        return subprocess.run(
+            [sys.executable, ROOT / "flip_rack.py", "--resume", path,
+             "--front-work", "1", "--front-hold", "2", "--back-work", "2", "--back-hold", "1", *args],
+            cwd=self.path.parent, capture_output=True, timeout=10,
+            env={**os.environ, "PYTHONIOENCODING": encoding + ":strict"},
+        )
+
+    def test_example_keeps_occupied_slot_identity_and_beats_greedy(self):
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stderr, b"")
+        text = result.stdout.decode()
+        self.assertIn("Remaining batch dry by minute 7 from snapshot (modeled).", text)
+        self.assertIn("fronts first 8 min; flip ready cards first 8 min", text)
+        self.assertIn("0–1    Wait for the rack", text)
+        self.assertIn("Front of card new-1 → slot 1", text)
+        self.assertIn("Flip and stamp card C4 back → same slot 2", text)
+        self.assertIn("minute 1 card C3 (slot 1); minute 5 card C4 (slot 2)", text)
+        self.assertEqual(oracle(Batch(1, 2, 1, 2, 2, 1), (("done", 1), ("turn", 0))), 7)
+
+    def test_strict_ascii_pipe_falls_back_without_losing_actions(self):
+        result = self.cli(encoding="ascii")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stderr, b"")
+        text = result.stdout.decode("ascii")
+        self.assertIn("0-1    Wait for the rack", text)
+        self.assertIn("Front of card new-1 -> slot 1", text)
+
+    def test_release_only_and_finished_snapshots(self):
+        for remaining, expected in ((1, b"minute 1 card A (slot 1)"), (None, b"No unfinished cards")):
+            row = None if remaining is None else {"id": "A", "side": "back", "remaining": remaining}
+            self.path.write_text(json.dumps({"blank_cards": 0, "slots": [row]}))
+            result = self.cli(path=self.path)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertIn(expected, result.stdout)
+            self.assertNotIn(b"Front of card", result.stdout)
+
+    def test_malformed_and_mixed_modes_fail_without_a_plan(self):
+        row = {"id": "A", "side": "front", "remaining": 0}
+        invalid = [
+            {"blank_cards": True, "slots": [None]},
+            {"blank_cards": 8, "slots": [row]},
+            {"blank_cards": 0, "slots": []},
+            {"blank_cards": 0, "slots": [row, row]},
+            {"blank_cards": 0, "slots": [{**row, "remaining": True}]},
+            {"blank_cards": 0, "slots": [{**row, "remaining": 0.0}]},
+            {"blank_cards": 0, "slots": [{**row, "remaining": 61}]},
+            {"blank_cards": 0, "slots": [{**row, "side": "back"}]},
+            {"blank_cards": 0, "slots": [{**row, "side": "working"}]},
+            {"blank_cards": 0, "slots": [{**row, "id": "new-1"}]},
+            {"blank_cards": 0, "slots": [{**row, "id": "not ascii \u00e9"}]},
+        ]
+        for item in invalid:
+            with self.subTest(item=item):
+                self.path.write_text(json.dumps(item))
+                result = self.cli(path=self.path)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertEqual(result.stdout, b"")
+                self.assertNotIn(b"Traceback", result.stderr)
+        self.path.write_text('{"blank_cards":0,"blank_cards":1,"slots":[null]}')
+        self.assertEqual(self.cli(path=self.path).returncode, 2)
+        for flag in ("--deadline", "--cards", "--slots"):
+            result = self.cli(flag, "1")
+            self.assertEqual(result.returncode, 2, result)
+            self.assertIn(b"cannot be combined", result.stderr)
+            self.assertEqual(result.stdout, b"")
+
+    def test_150_restarts_match_minute_expansion_with_physical_slots(self):
+        options = (None, ("turn", 0), ("turn", 1), ("done", 1), ("done", 2))
+        for left, right in product(options, repeat=2):
+            for blanks, back_work in product(range(3), (1, 2)):
+                slots = (left, right)
+                rack = Rack(blanks, tuple(sorted(r[1] for r in slots if r and r[0] == "turn")),
+                            tuple(sorted(r[1] for r in slots if r and r[0] == "done")))
+                batch = Batch(blanks, 2, 1, 2, back_work, 1)
+                with self.subTest(batch=batch, slots=slots):
+                    self.assertEqual(schedule(batch, rack)[0], oracle(batch, slots))
