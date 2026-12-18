@@ -74,9 +74,13 @@ The batch is done in 7 modeled minutes from the snapshot, rather than
 - The four work/hold flags apply to future stamping and holds. A current
   hold uses its given remaining time. Blank cards plus occupied slots
   cannot exceed eight cards.
-- Don't use `--cards`, `--slots` or `--deadline` with `--resume`.
-  A continuation finishes all unfinished cards in the snapshot; it does
-  not drop blanks to fit a deadline.
+- Don't use `--cards` or `--slots` with `--resume`. Without a deadline,
+  the plan finishes all unfinished cards in the snapshot.
+- Add `--deadline` to leave some remaining blanks unstarted while still
+  finishing every occupied card. Count the deadline from the snapshot.
+  In the example, `--deadline 6` finishes C3 and C4, but starts no blank.
+  If the occupied cards alone cannot make the deadline, the tool says so
+  and shows their earliest completion plan without starting any blanks.
 
 ## What the model assumes
 

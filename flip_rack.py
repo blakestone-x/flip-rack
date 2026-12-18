@@ -110,16 +110,22 @@ def schedule(batch, initial=None):
     return solve(Rack(batch.cards) if initial is None else initial)
 
 
-def by_deadline(batch, deadline):
-    """Return the largest complete batch and its earliest-finish recipe."""
-    low, high = 1, batch.cards
-    best = replace(batch, cards=0), 0, ()
+def by_deadline(batch, deadline, initial=None):
+    """Maximize new blanks, retaining the earliest plan for mandatory work."""
+    def plan(count):
+        candidate = replace(batch, cards=count)
+        rack = replace(initial, blanks=count) if initial is not None else None
+        return candidate, *schedule(candidate, rack)
+
+    best = plan(0)
+    if best[1] > deadline:
+        return best  # Existing cards alone are already too late.
+    low, high = 1, initial.blanks if initial is not None else batch.cards
     while low <= high:
         count = (low + high) // 2
-        candidate = replace(batch, cards=count)
-        finish, recipe = schedule(candidate)
-        if finish <= deadline:
-            best = candidate, finish, recipe
+        result = plan(count)
+        if result[1] <= deadline:
+            best = result
             low = count + 1
         else:
             high = count - 1
@@ -216,21 +222,29 @@ def main():
     opts = vars(args)
     deadline = opts.pop("deadline")
     resume = opts.pop("resume")
+    if deadline is not None and deadline < 0:
+        ap.error("--deadline must be a nonnegative whole minute")
     if resume is not None:
-        if deadline is not None or opts["cards"] is not None or opts["slots"] is not None:
-            ap.error("--resume cannot be combined with --cards, --slots or --deadline")
+        if opts["cards"] is not None or opts["slots"] is not None:
+            ap.error("--resume cannot be combined with --cards or --slots")
         try:
             opts["slots"], initial, occupied = read_snapshot(resume)
         except (OSError, ValueError, RecursionError) as exc:
             ap.error(str(exc))
         opts["cards"] = initial.blanks
         batch = Batch(**opts)
-        print_plan(batch, *schedule(batch, initial), initial, occupied)
+        if deadline is None:
+            print_plan(batch, *schedule(batch, initial), initial, occupied)
+            return
+        planned, finish, recipe = by_deadline(batch, deadline, initial)
+        print(f"Deadline: minute {deadline} from snapshot | Start {planned.cards} of "
+              f"{initial.blanks} remaining blanks; finish all {len(occupied)} occupied cards.")
+        if finish > deadline:
+            print("Already occupied cards cannot all finish by the deadline; no new blanks scheduled.")
+        print_plan(planned, finish, recipe, replace(initial, blanks=planned.cards), occupied)
         return
     if opts["cards"] is None or opts["slots"] is None:
         ap.error("--cards and --slots are required unless using --resume")
-    if deadline is not None and deadline < 0:
-        ap.error("--deadline must be a nonnegative whole minute")
     batch = Batch(**opts)
     if deadline is None:
         print_plan(batch, *schedule(batch))

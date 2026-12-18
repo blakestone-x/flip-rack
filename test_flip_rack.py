@@ -188,6 +188,41 @@ class ResumeTests(unittest.TestCase):
         self.assertIn("minute 1 card C3 (slot 1); minute 5 card C4 (slot 2)", text)
         self.assertEqual(oracle(Batch(1, 2, 1, 2, 2, 1), (("done", 1), ("turn", 0))), 7)
 
+    def test_resume_deadline_keeps_occupied_cards_and_only_drops_blanks(self):
+        for deadline, blanks, finish in ((2, 0, 3), (3, 0, 3), (6, 0, 3), (7, 1, 7)):
+            with self.subTest(deadline=deadline):
+                result = self.cli("--deadline", str(deadline))
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(result.stderr, b"")
+                text = result.stdout.decode()
+                self.assertIn(f"Start {blanks} of 1 remaining blanks; finish all 2 occupied cards.", text)
+                self.assertIn(f"Remaining batch dry by minute {finish} from snapshot (modeled).", text)
+                self.assertIn("card C3 (slot 1)", text)
+                self.assertIn("card C4 (slot 2)", text)
+                self.assertEqual("Front of card new-1" in text, bool(blanks))
+                self.assertEqual("cannot all finish by the deadline" in text, finish > deadline)
+
+    def test_resume_deadline_rejects_negative_without_a_plan(self):
+        result = self.cli("--deadline", "-1")
+        self.assertEqual(result.returncode, 2, result)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"nonnegative", result.stderr)
+
+    def test_resume_deadline_matches_minute_oracle(self):
+        options = (None, ("turn", 0), ("turn", 1), ("done", 2))
+        for slots in product(options, repeat=2):
+            batch = Batch(2, 2, 1, 2, 2, 1)
+            initial = Rack(2, tuple(sorted(r[1] for r in slots if r and r[0] == "turn")),
+                           tuple(sorted(r[1] for r in slots if r and r[0] == "done")))
+            ends = [oracle(replace(batch, cards=n), slots) for n in range(3)]
+            for deadline in range(ends[-1] + 2):
+                with self.subTest(slots=slots, deadline=deadline):
+                    feasible = [n for n, end in enumerate(ends) if end <= deadline]
+                    count = max(feasible, default=0)
+                    planned, finish, recipe = by_deadline(batch, deadline, initial)
+                    self.assertEqual((planned.cards, finish), (count, ends[count]))
+                    self.assertEqual(recipe, schedule(planned, replace(initial, blanks=count))[1])
+
     def test_strict_ascii_pipe_falls_back_without_losing_actions(self):
         result = self.cli(encoding="ascii")
         self.assertEqual(result.returncode, 0, result)
@@ -229,7 +264,7 @@ class ResumeTests(unittest.TestCase):
                 self.assertNotIn(b"Traceback", result.stderr)
         self.path.write_text('{"blank_cards":0,"blank_cards":1,"slots":[null]}')
         self.assertEqual(self.cli(path=self.path).returncode, 2)
-        for flag in ("--deadline", "--cards", "--slots"):
+        for flag in ("--cards", "--slots"):
             result = self.cli(flag, "1")
             self.assertEqual(result.returncode, 2, result)
             self.assertIn(b"cannot be combined", result.stderr)
